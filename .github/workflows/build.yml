@@ -1,0 +1,356 @@
+name: Build APK
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.5
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/example/robloxwatch
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "RobloxWatch"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.2.0" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.22" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.robloxwatch"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.robloxwatch"
+                  minSdk = 24
+                  targetSdk = 33
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
+              <application android:label="RF Watch" android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".WatchService" android:exported="false" />
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/robloxwatch/Store.kt <<'EOF'
+          package com.example.robloxwatch
+
+          class Slot(val name: String, val pkg: String) {
+              @Volatile var lastBeat = 0L
+              @Volatile var user = "-"
+              @Volatile var job = "-"
+              @Volatile var rejoins = 0
+              @Volatile var lastLaunch = 0L
+          }
+
+          object Store {
+              @Volatile var slots: List<Slot> = emptyList()
+              @Volatile var startedAt = 0L
+              @Volatile var totalRejoins = 0
+              const val PORT = 8765
+              const val ALIVE_MS = 45_000L
+
+              fun parse(text: String): List<Slot> = text.lines().mapNotNull {
+                  val p = it.trim().split("=")
+                  if (p.size == 2 && p[0].isNotBlank() && p[1].isNotBlank()) Slot(p[0].trim(), p[1].trim()) else null
+              }
+
+              fun alive(s: Slot) = System.currentTimeMillis() - s.lastBeat < ALIVE_MS
+          }
+          EOF
+          cat > app/src/main/java/com/example/robloxwatch/WatchService.kt <<'EOF'
+          package com.example.robloxwatch
+
+          import android.app.*
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import java.net.InetAddress
+          import java.net.ServerSocket
+          import java.net.Socket
+
+          class WatchService : Service() {
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var server: ServerSocket? = null
+
+              private val tick = object : Runnable {
+                  override fun run() { monitor(); handler.postDelayed(this, 10_000) }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val chId = "watch"
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(NotificationChannel(chId, "RF Watch", NotificationManager.IMPORTANCE_LOW))
+                  }
+                  val n = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, chId) else Notification.Builder(this)
+                  n.setContentTitle("RF Watch is running").setSmallIcon(android.R.drawable.ic_menu_rotate)
+                  startForeground(1, n.build())
+
+                  val prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+                  Store.slots = Store.parse(prefs.getString("slots", "") ?: "")
+                  Store.startedAt = System.currentTimeMillis()
+                  startServer()
+                  handler.removeCallbacks(tick)
+                  handler.postDelayed(tick, 90_000)   // รอ 90 วิ ให้จอที่เปิดอยู่แล้วส่งสัญญาณก่อน
+                  return START_STICKY
+              }
+
+              private fun startServer() {
+                  if (server != null) return
+                  Thread {
+                      try {
+                          val ss = ServerSocket(Store.PORT, 50, InetAddress.getByName("127.0.0.1"))
+                          server = ss
+                          while (!ss.isClosed) {
+                              val c = ss.accept()
+                              Thread { handle(c) }.start()
+                          }
+                      } catch (e: Exception) {
+                          server = null
+                      }
+                  }.start()
+              }
+
+              private fun handle(c: Socket) {
+                  try {
+                      c.soTimeout = 3000
+                      val r = BufferedReader(InputStreamReader(c.getInputStream()))
+                      val first = r.readLine() ?: return
+                      while (true) {
+                          val l = r.readLine()
+                          if (l == null || l.isEmpty()) break
+                      }
+                      val path = first.split(" ").getOrNull(1) ?: return
+                      val u = Uri.parse("http://x$path")
+                      val slot = Store.slots.find { it.name == u.getQueryParameter("slot") }
+                      if (slot != null) {
+                          slot.user = u.getQueryParameter("user") ?: "-"
+                          slot.job = (u.getQueryParameter("job") ?: "-").take(8)
+                          slot.lastBeat = System.currentTimeMillis()
+                      }
+                      c.getOutputStream().write(
+                          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".toByteArray()
+                      )
+                  } catch (e: Exception) {
+                  } finally {
+                      try { c.close() } catch (e: Exception) {}
+                  }
+              }
+
+              // เปิดทีละจอต่อรอบ กันเครื่องค้าง
+              private fun monitor() {
+                  val now = System.currentTimeMillis()
+                  val s = Store.slots.firstOrNull { !Store.alive(it) && now - it.lastLaunch > 120_000 } ?: return
+                  launch(s)
+                  s.lastLaunch = now
+                  s.rejoins++
+                  Store.totalRejoins++
+              }
+
+              private fun launch(s: Slot) {
+                  val placeId = getSharedPreferences("cfg", MODE_PRIVATE).getString("placeId", "8304191830") ?: "8304191830"
+                  try {
+                      val i = Intent(Intent.ACTION_VIEW, Uri.parse("roblox://placeId=$placeId"))
+                          .setPackage(s.pkg)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      startActivity(i)
+                  } catch (e: Exception) {
+                      packageManager.getLaunchIntentForPackage(s.pkg)?.let {
+                          it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          startActivity(it)
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  handler.removeCallbacks(tick)
+                  try { server?.close() } catch (e: Exception) {}
+                  server = null
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF
+          cat > app/src/main/java/com/example/robloxwatch/BootReceiver.kt <<'EOF'
+          package com.example.robloxwatch
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  if (ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).getBoolean("on", false)) {
+                      val s = Intent(ctx, WatchService::class.java)
+                      if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(s) else ctx.startService(s)
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/robloxwatch/MainActivity.kt <<'EOF'
+          package com.example.robloxwatch
+
+          import android.app.Activity
+          import android.app.ActivityManager
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.*
+
+          class MainActivity : Activity() {
+
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var status: TextView
+
+              private val refresh = object : Runnable {
+                  override fun run() { status.text = render(); handler.postDelayed(this, 2000) }
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(32, 48, 32, 32)
+                  }
+                  fun tv(t: String) = TextView(this).apply { text = t; textSize = 15f }
+                  fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
+                  val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+                  val match = ViewGroup.LayoutParams.MATCH_PARENT
+
+                  val place = EditText(this).apply { setText(prefs.getString("placeId", "8304191830")) }
+                  val slots = EditText(this).apply {
+                      setText(prefs.getString("slots", ""))
+                      hint = "02=com.roblox.client"
+                      minLines = 4
+                      gravity = Gravity.TOP
+                  }
+
+                  root.addView(tv("RF Watch  (เช็กจากสัญญาณของสคริปต์ในแต่ละจอ)"))
+                  root.addView(tv("PlaceId ที่ให้เปิด"))
+                  root.addView(place, match, wrap)
+                  root.addView(tv("รายการจอ (บรรทัดละ 1 จอ: เลขจอ=ชื่อแพ็กเกจ)"))
+                  root.addView(slots, match, wrap)
+                  root.addView(btn("ตรวจหาแอป Roblox ในเครื่อง") { slots.setText(scan()) })
+                  root.addView(btn("ให้สิทธิ์ Display over other apps") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  })
+                  root.addView(btn("เริ่มทำงาน") {
+                      prefs.edit()
+                          .putString("placeId", place.text.toString().trim())
+                          .putString("slots", slots.text.toString())
+                          .putBoolean("on", true).apply()
+                      val s = Intent(this, WatchService::class.java)
+                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(s) else startService(s)
+                      Toast.makeText(this, "เริ่มแล้ว", Toast.LENGTH_SHORT).show()
+                  })
+                  root.addView(btn("หยุดทำงาน") {
+                      prefs.edit().putBoolean("on", false).apply()
+                      stopService(Intent(this, WatchService::class.java))
+                      Store.slots = emptyList()
+                      Toast.makeText(this, "หยุดแล้ว", Toast.LENGTH_SHORT).show()
+                  })
+                  status = tv("")
+                  root.addView(status, match, wrap)
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              override fun onResume() { super.onResume(); handler.post(refresh) }
+              override fun onPause() { handler.removeCallbacks(refresh); super.onPause() }
+
+              private fun scan(): String =
+                  packageManager.getInstalledApplications(0)
+                      .filter {
+                          it.packageName != packageName &&
+                              (it.packageName.startsWith("com.roblox") ||
+                                  packageManager.getApplicationLabel(it).toString().contains("roblox", true))
+                      }
+                      .map { it.packageName }.sorted()
+                      .mapIndexed { i, p -> "%02d=%s".format(i + 1, p) }
+                      .joinToString("\n")
+
+              private fun render(): String {
+                  val ss = Store.slots
+                  if (ss.isEmpty()) return "\nยังไม่ได้เริ่มทำงาน"
+                  val mi = ActivityManager.MemoryInfo()
+                  (getSystemService(ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(mi)
+                  val mins = (System.currentTimeMillis() - Store.startedAt) / 60000
+                  val sb = StringBuilder("\n")
+                  sb.append("ในเกม ${ss.count { Store.alive(it) }}/${ss.size} · รีจอยรวม ${Store.totalRejoins}\n")
+                  sb.append("แรมว่าง %.1f / %.1f GB · ทำงาน %d ชม. %d น.\n\n".format(mi.availMem / 1e9, mi.totalMem / 1e9, mins / 60, mins % 60))
+                  for (s in ss) {
+                      val on = Store.alive(s)
+                      sb.append(if (on) "🟢" else "🔴")
+                      sb.append(" จอ ${s.name} ${if (on) "ในเกม" else "หลุด/รอเปิด"} · ${s.user} · ห้อง ${s.job} · รีจอย ${s.rejoins}\n")
+                  }
+                  return sb.toString()
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RFWatch-apk
+          path: app/build/outputs/apk/debug/*.apk
